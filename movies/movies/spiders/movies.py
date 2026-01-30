@@ -1,3 +1,4 @@
+import json
 import re
 import scrapy
 
@@ -33,7 +34,7 @@ class WikiMoviesAlphaSpider(scrapy.Spider):
     - на странице фильма читает инфобокс (table.infobox) и достаёт нужные поля
     """
     name = "wiki_movies_alpha"
-    allowed_domains = ["ru.wikipedia.org"]
+    allowed_domains = ["ru.wikipedia.org", "www.imdb.com", "imdb.com", "www.wikidata.org"]
     start_urls = [CATEGORY_URL]
 
     custom_settings = {
@@ -49,6 +50,14 @@ class WikiMoviesAlphaSpider(scrapy.Spider):
         "FEED_EXPORT_ENCODING": "utf-8-sig",
 
         "LOG_LEVEL": "INFO",
+        "DEFAULT_REQUEST_HEADERS": {
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+        "USER_AGENT": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/122.0.0.0 Safari/537.36"
+        ),
     }
 
     LABELS = {
@@ -111,6 +120,8 @@ class WikiMoviesAlphaSpider(scrapy.Spider):
             country=country,
             year=year,
             wikipedia_url=response.url,
+            imdb_id="",
+            imdb_rating="",
         )
         self.logger.info(
             "Данные фильма собраны: title=%s, genre=%s, director=%s, country=%s, year=%s",
@@ -120,6 +131,28 @@ class WikiMoviesAlphaSpider(scrapy.Spider):
             country,
             year,
         )
+        imdb_id = self.extract_imdb_id(response)
+        if imdb_id:
+            item["imdb_id"] = imdb_id
+            imdb_url = f"https://www.imdb.com/title/{imdb_id}/"
+            self.logger.info("Нашел IMDb id: %s (%s)", imdb_id, imdb_url)
+            yield self.build_imdb_request(imdb_url, item)
+            return
+
+        qid = self.extract_wikidata_qid(response)
+        if qid:
+            wikidata_url = f"https://www.wikidata.org/wiki/Special:EntityData/{qid}.json"
+            self.logger.info("IMDb id не найден, иду в Wikidata: %s", wikidata_url)
+            yield response.follow(
+                wikidata_url,
+                callback=self.parse_wikidata,
+                cb_kwargs={"item": item, "qid": qid},
+                headers={"Referer": response.url},
+                dont_filter=True,
+            )
+            return
+
+        self.logger.info("IMDb не найден для: %s", title)
         yield item
 
     def extract_title(self, response: scrapy.http.Response) -> str:
@@ -136,6 +169,26 @@ class WikiMoviesAlphaSpider(scrapy.Spider):
         raw_title = response.css("title::text").get() or ""
         raw_title = raw_title.split("— Википедия")[0]
         return clean_text(raw_title)
+
+    def extract_imdb_id(self, response: scrapy.http.Response) -> str:
+        for href in response.css("a::attr(href)").getall():
+            imdb_id = self._match_imdb_id(href)
+            if imdb_id:
+                return imdb_id
+        return ""
+
+    def extract_wikidata_qid(self, response: scrapy.http.Response) -> str:
+        href = response.css("li#t-wikibase a::attr(href)").get()
+        qid = self._match_wikidata_qid(href or "")
+        if qid:
+            return qid
+
+        href = response.css('a[href*="wikidata.org/wiki/"]::attr(href)').get()
+        qid = self._match_wikidata_qid(href or "")
+        if qid:
+            return qid
+
+        return self._match_wikidata_qid(response.text) or ""
 
     def extract_by_labels(self, infobox_sel, labels_set) -> str:
         if not infobox_sel:
@@ -178,6 +231,20 @@ class WikiMoviesAlphaSpider(scrapy.Spider):
         m = re.search(r"(18|19|20)\d{2}", s)
         return m.group(0) if m else ""
 
+    @staticmethod
+    def _match_imdb_id(text: str) -> str:
+        if not text or "imdb" not in text:
+            return ""
+        match = re.search(r"(tt\d{6,10})", text)
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _match_wikidata_qid(text: str) -> str:
+        if not text:
+            return ""
+        match = re.search(r"\bQ\d+\b", text)
+        return match.group(0) if match else ""
+
     def find_next_link(self, response: scrapy.http.Response, container_id: str) -> str:
         container_sel = response.css(f"div#{container_id}")
         if not container_sel:
@@ -195,3 +262,105 @@ class WikiMoviesAlphaSpider(scrapy.Spider):
             './/a[contains(normalize-space(.), "Следующая")]/@href'
         ).get()
         return href or ""
+
+    def parse_imdb_rating(self, response: scrapy.http.Response, item: MovieItem):
+        self.logger.info(
+            "Парсю рейтинг IMDb: %s (status=%s, bytes=%s)",
+            response.url,
+            response.status,
+            len(response.text),
+        )
+        rating = ""
+
+        scripts = response.xpath('//script[@type="application/ld+json"]/text()').getall()
+        for raw in scripts:
+            raw = (raw or "").strip()
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+
+            rating = self._find_rating_in_json(data)
+            if rating:
+                break
+
+        if not rating:
+            rating = response.css(
+                'div[data-testid="hero-rating-bar__aggregate-rating__score"] span::text'
+            ).get() or ""
+            rating = rating.strip()
+
+        if not rating:
+            match = re.search(r'"ratingValue"\s*:\s*"([^"]+)"', response.text)
+            if match:
+                rating = match.group(1).strip()
+
+        item["imdb_rating"] = rating or ""
+        self.logger.info("IMDb рейтинг: %s", item["imdb_rating"] or "не найден")
+        yield item
+
+    def parse_wikidata(self, response: scrapy.http.Response, item: MovieItem, qid: str):
+        imdb_id = ""
+        try:
+            data = json.loads(response.text)
+        except json.JSONDecodeError:
+            self.logger.info("Wikidata: не смог распарсить JSON для %s", qid)
+            yield item
+            return
+
+        entity = (data.get("entities") or {}).get(qid, {})
+        claims = entity.get("claims") or {}
+        p345 = claims.get("P345")
+        if isinstance(p345, list) and p345:
+            imdb_id = (
+                p345[0]
+                .get("mainsnak", {})
+                .get("datavalue", {})
+                .get("value", "")
+            )
+
+        if imdb_id:
+            item["imdb_id"] = imdb_id
+            imdb_url = f"https://www.imdb.com/title/{imdb_id}/"
+            self.logger.info("Wikidata нашел IMDb id: %s", imdb_id)
+            yield self.build_imdb_request(imdb_url, item)
+            return
+
+        self.logger.info("Wikidata не содержит IMDb id для %s", qid)
+        yield item
+
+    def _find_rating_in_json(self, data) -> str:
+        if isinstance(data, dict):
+            agg = data.get("aggregateRating")
+            if isinstance(agg, dict) and agg.get("ratingValue"):
+                return str(agg.get("ratingValue")).strip()
+            graph = data.get("@graph")
+            if isinstance(graph, list):
+                for node in graph:
+                    rating = self._find_rating_in_json(node)
+                    if rating:
+                        return rating
+            for value in data.values():
+                rating = self._find_rating_in_json(value)
+                if rating:
+                    return rating
+        elif isinstance(data, list):
+            for item in data:
+                rating = self._find_rating_in_json(item)
+                if rating:
+                    return rating
+        return ""
+
+    def build_imdb_request(self, imdb_url: str, item: MovieItem) -> scrapy.Request:
+        return scrapy.Request(
+            imdb_url,
+            callback=self.parse_imdb_rating,
+            cb_kwargs={"item": item},
+            headers={
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": item.get("wikipedia_url") or "",
+            },
+            dont_filter=True,
+        )

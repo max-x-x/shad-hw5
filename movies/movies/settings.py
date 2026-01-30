@@ -91,6 +91,15 @@ FEEDS = {
     "movies.csv": {
         "format": "csv",
         "encoding": "utf-8-sig",
-        "fields": ["title", "genre", "director", "country", "year", "wikipedia_url"],
+        "fields": [
+            "title",
+            "genre",
+            "director",
+            "country",
+            "year",
+            "imdb_id",
+            "imdb_rating",
+            "wikipedia_url",
+        ],
     }
 }
