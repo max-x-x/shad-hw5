@@ -36,5 +36,3 @@ htmlcov/
 # Jupyter
 .ipynb_checkpoints/
 
-# Outputs
-/movies/*.csv

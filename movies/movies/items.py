@@ -8,3 +8,5 @@ class MovieItem(scrapy.Item):
     country = scrapy.Field()
     year = scrapy.Field()
     wikipedia_url = scrapy.Field()
+    imdb_id = scrapy.Field()
+    imdb_rating = scrapy.Field()
